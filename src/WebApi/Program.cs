@@ -1,4 +1,5 @@
 using StackExchange.Redis;
+using TransitRouting.Application.Abstractions;
 using TransitRouting.Application.Routing;
 using TransitRouting.Application.UseCases.Telemetry;
 using TransitRouting.Domain.Interfaces;
@@ -7,20 +8,32 @@ using TransitRouting.Domain.Services;
 using TransitRouting.Infrastructure.Caching;
 using TransitRouting.Infrastructure.Persistence;
 using TransitRouting.Infrastructure.Routing;
+using TransitRouting.Infrastructure.Security;
 using TransitRouting.Infrastructure.Simulation;
+using TransitRouting.WebApi.Configuration;
+using TransitRouting.WebApi.Contracts;
 using TransitRouting.WebApi.Hubs;
+using TransitRouting.WebApi.Middleware;
 using TransitRouting.WebApi.Realtime;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Fail-fast en Producción: credenciales por defecto, conexiones o claves de ingestión faltantes.
+StartupValidator.ValidateOrThrow(builder);
+
 string pgConn = builder.Configuration.GetConnectionString("TransitDb") ?? string.Empty;
 string redisConn = builder.Configuration.GetConnectionString("Redis") ?? string.Empty;
 
+IConnectionMultiplexer? redisMultiplexer = null;
 if (!string.IsNullOrWhiteSpace(redisConn))
 {
-    builder.Services.AddSingleton<IConnectionMultiplexer>(
-        _ => ConnectionMultiplexer.Connect(redisConn));
+    redisMultiplexer = ConnectionMultiplexer.Connect(redisConn);
+    builder.Services.AddSingleton(redisMultiplexer);
     builder.Services.AddSingleton<IDeviationStateStore, RedisDeviationStateStore>();
+}
+else
+{
+    builder.Services.AddSingleton<IDeviationStateStore, InMemoryDeviationStateStore>();
 }
 
 if (!string.IsNullOrWhiteSpace(pgConn))
@@ -30,14 +43,40 @@ if (!string.IsNullOrWhiteSpace(pgConn))
     builder.Services.AddHostedService<RaptorGraphWarmupService>();
 }
 
+// Overlay en vivo: compartido vía Redis cuando está disponible (consistencia entre réplicas),
+// con fallback a caché local para degradación elegante on-premise sin Redis.
 builder.Services.AddSingleton<InMemoryLiveScheduleOverlay>();
-builder.Services.AddSingleton<ILiveScheduleOverlay>(sp => sp.GetRequiredService<InMemoryLiveScheduleOverlay>());
+if (redisMultiplexer is not null)
+{
+    builder.Services.AddSingleton(sp =>
+    {
+        var shared = new RedisLiveScheduleOverlay(
+            sp.GetRequiredService<IConnectionMultiplexer>(),
+            cacheTtl: TimeSpan.FromSeconds(5));
+        return (ILiveScheduleOverlay)new DistributedLiveScheduleOverlay(
+            shared,
+            sp.GetRequiredService<InMemoryLiveScheduleOverlay>(),
+            sp.GetRequiredService<ILogger<DistributedLiveScheduleOverlay>>());
+    });
+}
+else
+{
+    builder.Services.AddSingleton<ILiveScheduleOverlay>(sp => sp.GetRequiredService<InMemoryLiveScheduleOverlay>());
+}
+
 builder.Services.AddSingleton<EtaCalculationService>();
 builder.Services.AddSingleton<ILiveEtaPublisher, SignalREtaPublisher>();
+builder.Services.AddSingleton<ITelemetryPipelineOptions>(sp => new ConfigurationTelemetryOptions(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<ITelemetryRateLimiter, SlidingWindowRateLimiter>();
+builder.Services.AddSingleton<IIngestKeyValidator>(sp =>
+{
+    var keys = sp.GetSection("Security:IngestApiKeys").Get<string[]>() ?? [];
+    return new ConfigurationIngestKeyValidator(keys);
+});
 builder.Services.AddScoped<EvaluateTelemetryUseCase>();
 
 var signalRBuilder = builder.Services.AddSignalR();
-if (!string.IsNullOrWhiteSpace(redisConn))
+if (redisMultiplexer is not null)
 {
     signalRBuilder.AddStackExchangeRedis(redisConn, options =>
     {
@@ -52,14 +91,45 @@ if (builder.Configuration.GetValue<bool>("TelemetrySimulator:Enabled"))
 
 var app = builder.Build();
 
-app.MapGet("/health", () => Results.Ok(new { status = "healthy", utc = DateTimeOffset.UtcNow }));
+app.UseMiddleware<GlobalErrorHandlingMiddleware>();
+
+app.MapGet("/health", (IRaptorGraphProvider? graphProvider) =>
+{
+    object? graph = graphProvider?.Current is { } snapshot
+        ? new { loadedAt = snapshot.LoadedAt, routes = snapshot.SchedulesByRoute.Count }
+        : null;
+    return Results.Ok(new { status = "healthy", utc = DateTimeOffset.UtcNow, graph });
+});
+
 app.MapHub<TransitLiveHub>("/hubs/transit-live");
 
 app.MapPost("/api/v1/telemetry/evaluate", async (
+    HttpContext httpContext,
     EvaluateTelemetryCommand command,
     EvaluateTelemetryUseCase useCase,
+    IIngestKeyValidator keyValidator,
+    ITelemetryRateLimiter rateLimiter,
     CancellationToken ct) =>
 {
+    // Autenticación de servicio: los pings GPS solo son aceptados de ingestores registrados.
+    string? apiKey = httpContext.Request.Headers["X-Api-Key"];
+    if (!keyValidator.IsValid(apiKey))
+    {
+        return Results.Json(
+            new { error = "unauthorized", detail = "X-Api-Key ausente o inválida." },
+            statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    // Anti-abuso por vehículo: evita inundaciones de telemetría falsa desde un mismo emisor.
+    int maxPerMinute = httpContext.RequestServices
+        .GetRequiredService<IConfiguration>().GetValue("Security:TelemetryMaxRequestsPerMinute", 60);
+    if (!rateLimiter.TryConsume(command.VehicleId, maxPerMinute, TimeSpan.FromMinutes(1)))
+    {
+        return Results.Json(
+            new { error = "rate_limited", detail = $"Límite de {maxPerMinute} req/min excedido para el vehículo." },
+            statusCode: StatusCodes.Status429TooManyRequests);
+    }
+
     var result = await useCase.ExecuteAsync(command, ct);
     return Results.Ok(result);
 });
@@ -69,6 +139,12 @@ app.MapPost("/api/v1/routes/plan", (
     IRaptorGraphProvider graphProvider,
     ILiveScheduleOverlay liveOverlay) =>
 {
+    if (request.OriginWalks.Any(w => string.IsNullOrWhiteSpace(w.StopId)) ||
+        request.DestinationWalks.Any(w => string.IsNullOrWhiteSpace(w.StopId)))
+    {
+        return Results.BadRequest(new { error = "bad_request", detail = "StopId no puede ser vacío." });
+    }
+
     var snapshot = graphProvider.Current;
     var router = snapshot.CreateMultiCriteriaRouter(liveOverlay);
 
@@ -82,24 +158,13 @@ app.MapPost("/api/v1/routes/plan", (
         request.MaxTransfers ?? 2,
         request.Currency ?? "PEN");
 
-    return Results.Ok(new
-    {
-        graphLoadedAt = snapshot.LoadedAt,
-        currency = request.Currency ?? "PEN",
-        options
-    });
-});
+    return Results.Ok(new RoutePlanResponse(
+        GraphLoadedAt: snapshot.LoadedAt,
+        LiveOverlayActive: true,
+        Currency: request.Currency ?? "PEN",
+        Options: options));
+}).DisableAntiforgery();
 
 app.Run();
-
-public sealed record StopWalkDto(string StopId, int WalkSeconds);
-
-public sealed record RoutePlanRequest(
-    IReadOnlyList<StopWalkDto> OriginWalks,
-    IReadOnlyList<StopWalkDto> DestinationWalks,
-    int DepartureTimeSeconds,
-    int? MaxTransfers = 2,
-    string? Currency = "PEN"
-);
 
 public partial class Program { }

@@ -42,6 +42,39 @@ if (!string.IsNullOrWhiteSpace(pgConn))
     builder.Services.AddSingleton<IRaptorGraphProvider>(_ => new PostgresRaptorGraphProvider(pgConn));
     builder.Services.AddHostedService<RaptorGraphWarmupService>();
 }
+else if (builder.Configuration.GetValue<bool>("Demo:UseInMemorySeed"))
+{
+    // Modo demo/desarrollo sin PostGIS: red seed en memoria para poder mostrar la app.
+    builder.Services.AddSingleton<InMemoryTelemetryRepository>(sp =>
+    {
+        var repo = new InMemoryTelemetryRepository();
+        repo.SeedHistoricalSpeed(7.5);
+
+        // Geometría aproximada del Corredor Rojo (Lima) de Avenida a Naranjal.
+        var shape = new List<(double Lat, double Lon)>
+        {
+            (-12.0464, -77.0436), (-12.0601, -77.0389), (-12.0738, -77.0328),
+            (-12.0872, -77.0269), (-12.0998, -77.0211), (-12.1129, -77.0148)
+        };
+        string[] stopIds = ["STOP_CR_AVENIDA", "STOP_CR_TOMASALBA", "STOP_CR_CENTRO",
+                           "STOP_CR_MARSANO", "STOP_CR_ANGAMOS", "STOP_CR_NARANJAL"];
+        var stops = shape.Select((pt, i) => new InMemoryTelemetryRepository.StopPoint(stopIds[i], i + 1, pt.Lat, pt.Lon)).ToList();
+
+        for (int i = 0; i < 8; i++)
+        {
+            repo.RegisterTrip(new($"TRIP_CR_{i:D2}", "ROUTE_CORREDOR_ROJO", stops, shape));
+            repo.RegisterTrip(new($"TRIP_MV_{i:D2}", "ROUTE_METRO_VERDE", stops, shape));
+        }
+        return repo;
+    });
+    builder.Services.AddSingleton<ITransitTelemetryRepository>(sp => sp.GetRequiredService<InMemoryTelemetryRepository>());
+    builder.Services.AddSingleton<IRaptorGraphProvider>(sp =>
+    {
+        var provider = new InMemoryRaptorGraphProvider();
+        provider.ReloadAsync().GetAwaiter().GetResult();
+        return provider;
+    });
+}
 
 // Overlay en vivo: compartido vía Redis cuando está disponible (consistencia entre réplicas),
 // con fallback a caché local para degradación elegante on-premise sin Redis.
@@ -70,7 +103,7 @@ builder.Services.AddSingleton<ITelemetryPipelineOptions>(sp => new Configuration
 builder.Services.AddSingleton<ITelemetryRateLimiter, SlidingWindowRateLimiter>();
 builder.Services.AddSingleton<IIngestKeyValidator>(sp =>
 {
-    var keys = sp.GetSection("Security:IngestApiKeys").Get<string[]>() ?? [];
+    var keys = sp.GetRequiredService<IConfiguration>().GetSection("Security:IngestApiKeys").Get<string[]>() ?? [];
     return new ConfigurationIngestKeyValidator(keys);
 });
 builder.Services.AddScoped<EvaluateTelemetryUseCase>();

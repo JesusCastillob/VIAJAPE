@@ -41,7 +41,7 @@ public sealed class GlobalErrorHandlingMiddleware(
     private static async Task WriteProblemAsync(HttpContext context, int status, string code, string detail)
     {
         if (context.Response.HasStarted)
-            throw new InvalidOperationException("No se puede escribir la respuesta de error: la respuesta ya comenzó.", inner: null);
+            throw new InvalidOperationException("No se puede escribir la respuesta de error: la respuesta ya comenzó.");
 
         context.Response.Clear();
         context.Response.StatusCode = status;

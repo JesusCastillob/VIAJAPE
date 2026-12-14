@@ -1,0 +1,93 @@
+services:
+  postgis:
+    image: postgis/postgis:16-3.4
+    container_name: transit_onprem_postgis
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-transit_db}
+      POSTGRES_USER: ${POSTGRES_USER:-transit_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CambiarEstaClaveSegura_2026!}
+      TZ: America/Lima
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata_onprem:/var/lib/postgresql/data
+      - ./db/01-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - transit_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transit_admin} -d ${POSTGRES_DB:-transit_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: transit_onprem_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata_onprem:/data
+    networks:
+      - transit_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  webapi:
+    build:
+      context: ..
+      dockerfile: src/WebApi/Dockerfile
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ConnectionStrings__TransitDb: "Host=postgis;Port=5432;Database=${POSTGRES_DB:-transit_db};Username=${POSTGRES_USER:-transit_admin};Password=${POSTGRES_PASSWORD:-CambiarEstaClaveSegura_2026!}"
+      ConnectionStrings__Redis: "redis:6379,abortConnect=false"
+      TelemetrySimulator__Enabled: "${SIMULATOR_ENABLED:-false}"
+      TZ: America/Lima
+    depends_on:
+      postgis:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - transit_net
+
+  webclient:
+    build:
+      context: ../client-react
+      dockerfile: Dockerfile
+    container_name: transit_onprem_webclient
+    restart: unless-stopped
+    depends_on:
+      - webapi
+    networks:
+      - transit_net
+
+  edge-proxy:
+    image: nginx:1.27-alpine
+    container_name: transit_onprem_edge
+    restart: unless-stopped
+    ports:
+      - "${EDGE_HTTP_PORT:-8080}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - webapi
+      - webclient
+    networks:
+      - transit_net
+
+volumes:
+  pgdata_onprem:
+  redisdata_onprem:
+
+networks:
+  transit_net:
+    driver: bridge
